@@ -1,20 +1,81 @@
 import os
 import uuid
-from fastapi import FastAPI, UploadFile, File, Form, Depends, HTTPException
+import time
+from collections import defaultdict
+from fastapi import FastAPI, UploadFile, File, Form, Depends, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import engine, Base, get_db
-from app.models.schemas import Application, Job, Interview
+from app.models.schemas import Application, Job, Interview, User
 from sqlalchemy import select
 from pydantic import BaseModel
 from typing import Optional, Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi.security import OAuth2PasswordRequestForm
+from app.auth import create_access_token, get_current_user, verify_password
+from app.config import settings
 
 # Directly import Member 3's drop-in evaluation module
 from app.services.ai_engine import evaluate_candidate
 
 app = FastAPI(title="Automated Hiring System API Pipeline")
+
+LOGIN_FAILURE_LIMIT = 5
+LOGIN_FAILURE_WINDOW_SECONDS = 15 * 60
+login_failures = defaultdict(list)
+
+def login_failure_key(email: str, request: Request) -> str:
+    client_ip = request.client.host if request.client else "unknown"
+    return f"{email.strip().lower()}|{client_ip}"
+
+def cleanup_expired_login_failures(now: float) -> None:
+    for failure_key, timestamps in list(login_failures.items()):
+        recent = [
+            timestamp
+            for timestamp in timestamps
+            if now - timestamp < LOGIN_FAILURE_WINDOW_SECONDS
+        ]
+        if recent:
+            login_failures[failure_key] = recent
+        else:
+            login_failures.pop(failure_key, None)
+
+def is_login_limited(key: str) -> tuple[bool, int]:
+    now = time.monotonic()
+    cleanup_expired_login_failures(now)
+    recent_failures = [
+        timestamp
+        for timestamp in login_failures[key]
+        if now - timestamp < LOGIN_FAILURE_WINDOW_SECONDS
+    ]
+    login_failures[key] = recent_failures
+    if len(recent_failures) >= LOGIN_FAILURE_LIMIT:
+        retry_after = max(
+            1,
+            int(LOGIN_FAILURE_WINDOW_SECONDS - (now - recent_failures[0])),
+        )
+        return True, retry_after
+    return False, 0
+
+def reset_login_failures(key: str) -> None:
+    login_failures.pop(key, None)
+
+def record_login_failure(key: str) -> int:
+    now = time.monotonic()
+    cleanup_expired_login_failures(now)
+    login_failures[key].append(now)
+    recent_failures = [
+        timestamp
+        for timestamp in login_failures[key]
+        if now - timestamp < LOGIN_FAILURE_WINDOW_SECONDS
+    ]
+    login_failures[key] = recent_failures
+    retry_after = max(
+        1,
+        int(LOGIN_FAILURE_WINDOW_SECONDS - (now - recent_failures[0])),
+    )
+    return retry_after
 
 # Setup a local folder to store incoming resume PDFs temporarily
 UPLOAD_DIR = "uploaded_resumes"
@@ -38,12 +99,23 @@ def validate_application_job_status(job: Job) -> None:
         )
 
 # Enable CORS so Member 1's React application can talk to your server securely
+cors_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+cors_origins.extend(
+    origin.strip()
+    for origin in settings.ALLOWED_ORIGINS.split(",")
+    if origin.strip()
+)
+cors_origins = list(dict.fromkeys(cors_origins))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  
+    allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 @app.on_event("startup")
@@ -90,6 +162,63 @@ async def startup():
                         text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
                     )
     print("[*] Database pipeline synchronized successfully!")
+
+class LoginResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+class CurrentUserResponse(BaseModel):
+    id: int
+    email: str
+    is_active: bool
+
+@app.post("/auth/login", response_model=LoginResponse)
+async def login(
+    request: Request,
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: AsyncSession = Depends(get_db),
+):
+    email = form_data.username.strip().lower()
+    failure_key = login_failure_key(email, request)
+    limited, retry_after = is_login_limited(failure_key)
+    if limited:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many login attempts",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    result = await db.execute(select(User).where(User.email == email))
+    user = result.scalar_one_or_none()
+    if user is None or not verify_password(form_data.password, user.password_hash):
+        retry_after = record_login_failure(failure_key)
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid email or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if not user.is_active:
+        retry_after = record_login_failure(failure_key)
+        raise HTTPException(
+            status_code=403,
+            detail="Account is inactive",
+        )
+
+    reset_login_failures(failure_key)
+    return LoginResponse(
+        access_token=create_access_token(
+            subject=str(user.id),
+            email=user.email,
+        )
+    )
+
+@app.get("/auth/me", response_model=CurrentUserResponse)
+async def auth_me(current_user: User = Depends(get_current_user)):
+    return CurrentUserResponse(
+        id=current_user.id,
+        email=current_user.email,
+        is_active=current_user.is_active,
+    )
 
 @app.post("/api/v1/apply")
 async def process_new_application(
@@ -249,7 +378,6 @@ def serialize_candidate(application: Application) -> dict:
         "missingSkills": application.missing_skills or [],
         "aiReasoning": application.ai_reasoning,
         "appliedDate": application.created_at.strftime("%Y-%m-%d") if application.created_at else None,
-        "resumeUrl": application.resume_path,
         "notes": application.notes or "",
     }
 
@@ -288,7 +416,11 @@ async def get_job(job_id: int, db: AsyncSession = Depends(get_db)):
 
 
 @app.post("/jobs")
-async def create_job(payload: dict, db: AsyncSession = Depends(get_db)):
+async def create_job(
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     job = Job(
         title=payload["title"],
         description=payload.get("description") or "",
@@ -312,7 +444,12 @@ async def create_job(payload: dict, db: AsyncSession = Depends(get_db)):
 
 
 @app.put("/jobs/{job_id}")
-async def update_job(job_id: int, payload: dict, db: AsyncSession = Depends(get_db)):
+async def update_job(
+    job_id: int,
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     result = await db.execute(select(Job).where(Job.id == job_id))
     job = result.scalar_one_or_none()
     if not job:
@@ -334,7 +471,12 @@ async def update_job(job_id: int, payload: dict, db: AsyncSession = Depends(get_
 
 
 @app.patch("/jobs/{job_id}/status")
-async def set_job_status(job_id: int, payload: dict, db: AsyncSession = Depends(get_db)):
+async def set_job_status(
+    job_id: int,
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     result = await db.execute(select(Job).where(Job.id == job_id))
     job = result.scalar_one_or_none()
     if not job:
@@ -346,7 +488,11 @@ async def set_job_status(job_id: int, payload: dict, db: AsyncSession = Depends(
 
 
 @app.delete("/jobs/{job_id}")
-async def delete_job(job_id: int, db: AsyncSession = Depends(get_db)):
+async def delete_job(
+    job_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     result = await db.execute(select(Job).where(Job.id == job_id))
     job = result.scalar_one_or_none()
     if not job:
@@ -357,7 +503,11 @@ async def delete_job(job_id: int, db: AsyncSession = Depends(get_db)):
 
 
 @app.get("/jobs/{job_id}/applicants")
-async def get_job_applicants(job_id: int, db: AsyncSession = Depends(get_db)):
+async def get_job_applicants(
+    job_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     result = await db.execute(select(Application).where(Application.job_id == job_id))
     return [serialize_candidate(application) for application in result.scalars().all()]
 
@@ -367,6 +517,7 @@ async def list_candidates(
     job_id: Optional[int] = None,
     status: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     query = select(Application)
     if job_id is not None:
@@ -378,7 +529,11 @@ async def list_candidates(
 
 
 @app.get("/candidates/{candidate_id}")
-async def get_candidate(candidate_id: str, db: AsyncSession = Depends(get_db)):
+async def get_candidate(
+    candidate_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     numeric_id = int(candidate_id.replace("cand-", "")) if candidate_id.startswith("cand-") else int(candidate_id)
     result = await db.execute(select(Application).where(Application.id == numeric_id))
     application = result.scalar_one_or_none()
@@ -388,7 +543,12 @@ async def get_candidate(candidate_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @app.patch("/candidates/{candidate_id}/status")
-async def set_candidate_status(candidate_id: str, payload: dict, db: AsyncSession = Depends(get_db)):
+async def set_candidate_status(
+    candidate_id: str,
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     numeric_id = int(candidate_id.replace("cand-", "")) if candidate_id.startswith("cand-") else int(candidate_id)
     result = await db.execute(select(Application).where(Application.id == numeric_id))
     application = result.scalar_one_or_none()
@@ -401,7 +561,12 @@ async def set_candidate_status(candidate_id: str, payload: dict, db: AsyncSessio
 
 
 @app.patch("/candidates/{candidate_id}/notes")
-async def set_candidate_notes(candidate_id: str, payload: dict, db: AsyncSession = Depends(get_db)):
+async def set_candidate_notes(
+    candidate_id: str,
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     numeric_id = int(candidate_id.replace("cand-", "")) if candidate_id.startswith("cand-") else int(candidate_id)
     result = await db.execute(select(Application).where(Application.id == numeric_id))
     application = result.scalar_one_or_none()
@@ -414,13 +579,20 @@ async def set_candidate_notes(candidate_id: str, payload: dict, db: AsyncSession
 
 
 @app.get("/interviews")
-async def list_interviews(db: AsyncSession = Depends(get_db)):
+async def list_interviews(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     result = await db.execute(select(Interview).order_by(Interview.id.desc()))
     return [serialize_interview(interview) for interview in result.scalars().all()]
 
 
 @app.post("/interviews")
-async def create_interview(payload: dict, db: AsyncSession = Depends(get_db)):
+async def create_interview(
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     interview = Interview(
         candidate_id=str(payload.get("candidateId")) if payload.get("candidateId") is not None else None,
         candidate_name=payload["candidateName"],
@@ -442,7 +614,12 @@ async def create_interview(payload: dict, db: AsyncSession = Depends(get_db)):
 
 
 @app.put("/interviews/{interview_id}")
-async def update_interview(interview_id: int, payload: dict, db: AsyncSession = Depends(get_db)):
+async def update_interview(
+    interview_id: int,
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     result = await db.execute(select(Interview).where(Interview.id == interview_id))
     interview = result.scalar_one_or_none()
     if not interview:
@@ -462,7 +639,12 @@ async def update_interview(interview_id: int, payload: dict, db: AsyncSession = 
 
 
 @app.patch("/interviews/{interview_id}/status")
-async def set_interview_status(interview_id: int, payload: dict, db: AsyncSession = Depends(get_db)):
+async def set_interview_status(
+    interview_id: int,
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     result = await db.execute(select(Interview).where(Interview.id == interview_id))
     interview = result.scalar_one_or_none()
     if not interview:
@@ -474,7 +656,11 @@ async def set_interview_status(interview_id: int, payload: dict, db: AsyncSessio
 
 
 @app.delete("/interviews/{interview_id}")
-async def delete_interview(interview_id: int, db: AsyncSession = Depends(get_db)):
+async def delete_interview(
+    interview_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     result = await db.execute(select(Interview).where(Interview.id == interview_id))
     interview = result.scalar_one_or_none()
     if not interview:

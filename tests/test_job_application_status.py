@@ -1,8 +1,14 @@
 import os
 import tempfile
 import unittest
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
+
+os.environ.setdefault(
+    "JWT_SECRET_KEY",
+    "test-only-secret-key-with-at-least-32-characters",
+)
 
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -14,6 +20,7 @@ from app.models.schemas import Job
 
 class JobApplicationEndpointTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        asyncio.get_running_loop().set_debug(False)
         self.temp_directory = tempfile.TemporaryDirectory()
         self.addAsyncCleanup(self.cleanup)
 

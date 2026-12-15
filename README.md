@@ -28,3 +28,22 @@ AHS-backend/
 ├── .env                 # Protected Environment Variable Store (Hidden Locally)
 ├── .gitignore           # Explicit Git System Exclusions Track
 └── requirements.txt     # Global Application Dependencies Index
+```
+
+## Create a recruiter
+
+Run the seed script from the `AHS-backend` directory:
+
+```bash
+python scripts/create_recruiter.py
+```
+
+Enter the recruiter email and password at the prompts. The password must be at
+least 12 characters and is never printed or logged. The script refuses to
+overwrite an existing email.
+
+## Login attempt limiter
+
+Login failures are limited per normalized email and direct client IP. The limiter
+is in-memory, is maintained separately by each backend process, and resets
+when a backend process restarts.
