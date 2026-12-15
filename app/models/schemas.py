@@ -15,7 +15,18 @@ class Job(Base):
     company_id = Column(Integer, ForeignKey("companies.id"))
     title = Column(String, nullable=False)
     description = Column(Text, nullable=False)
-    custom_questions = Column(JSON, nullable=True) # To dynamically feed Member 1's frontend form
+    department = Column(String, nullable=True)
+    location = Column(String, nullable=True)
+    job_type = Column(String, nullable=True)
+    experience = Column(String, nullable=True)
+    salary = Column(String, nullable=True)
+    status = Column(String, default="Active")
+    posted_date = Column(String, nullable=True)
+    applicant_count = Column(Integer, default=0)
+    deadline = Column(String, nullable=True)
+    required_skills = Column(JSON, nullable=True)
+    nice_to_have = Column(JSON, nullable=True)
+    custom_questions = Column(JSON, nullable=True)
 
 class Application(Base):
     __tablename__ = "applications"
@@ -27,5 +38,29 @@ class Application(Base):
     resume_path = Column(String, nullable=False)
     ai_score = Column(Integer, default=0)
     ai_reasoning = Column(String, nullable=True)
+    matched_skills = Column(JSON, nullable=True)
+    missing_skills = Column(JSON, nullable=True)
+    status = Column(String, default="Applied")
+    notes = Column(Text, nullable=True)
+    github_url = Column(String, nullable=True)
+    custom_answers = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Interview(Base):
+    __tablename__ = "interviews"
+
+    id = Column(Integer, primary_key=True, index=True)
+    candidate_id = Column(String, nullable=True)
+    candidate_name = Column(String, nullable=False)
+    job_title = Column(String, nullable=True)
+    round = Column(String, nullable=False)
+    date = Column(String, nullable=False)
+    time = Column(String, nullable=False)
+    duration = Column(Integer, default=60)
+    mode = Column(String, default="Video Call")
+    interviewers = Column(JSON, nullable=True)
+    status = Column(String, default="Scheduled")
+    meeting_link = Column(String, nullable=True)
+    notes = Column(Text, nullable=True)
     

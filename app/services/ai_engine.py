@@ -112,7 +112,12 @@ class ATSEngine:
 # -------------------------------------------------------------------
 # Backend Drop-in Compatibility
 # -------------------------------------------------------------------
-def evaluate_candidate(pdf_path: str, github_url: str = "", custom_answers: str = "") -> EvaluationResult:
+def evaluate_candidate(
+    pdf_path: str,
+    github_url: str = "",
+    custom_answers: str = "",
+    job_description: str = "",
+) -> EvaluationResult:
     """
     Wrapper function to act as a drop-in replacement for the FastAPI backend.
     """
@@ -130,15 +135,10 @@ def evaluate_candidate(pdf_path: str, github_url: str = "", custom_answers: str 
         
     final_text = clean_text + additional_context
     
-    dummy_jd = """
-    Job Title: Software Engineer
-    Requirements:
-    - Strong programming skills
-    - Good communication and team collaboration
-    - Relevant technical experience
-    """
-    
-    return engine.grade_candidate(final_text, dummy_jd)
+    if not job_description.strip():
+        raise ValueError("Job description is required for candidate evaluation.")
+
+    return engine.grade_candidate(final_text, job_description)
 
 # -------------------------------------------------------------------
 # Step 2: Generate the Test File
